@@ -101,6 +101,7 @@ export function DocumentsPanel({ documents, loading, selectedId, onSelect }: Pro
                   <span className="muted">{timeAgo(doc.uploaded_at)}</span>
                 </div>
                 {doc.status === 'processing' && doc.stage && <div className="doc-stage">{doc.stage}…</div>}
+                {doc.status === 'done' && doc.warning && <div className="doc-warning">{doc.warning}</div>}
                 {doc.status === 'failed' && doc.error && <div className="doc-error">{doc.error}</div>}
               </div>
             </li>

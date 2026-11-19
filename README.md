@@ -7,7 +7,7 @@ with a local Gemma model that answers **only** from that graph and cites the sou
 - **Ingestion:** `SimpleKGPipeline` from [neo4j-graphrag](https://neo4j.com/docs/neo4j-graphrag-python/current/), with automatic legal-domain schema extraction and entity resolution across documents.
 - **Retrieval:** `HybridCypherRetriever` (vector + fulltext search over chunks, then expansion to the entities and relationships linked to each chunk).
 - **Answers:** `GraphRAG` with a custom `RagTemplate` that restricts the model to the retrieved context. Conversations are stored in Neo4j with `Neo4jMessageHistory`.
-- **Models (via Ollama):** `gemma4:12b` for extraction and answers, `embeddinggemma:300m` for embeddings.
+- **Models (via Ollama):** `gemma4:e4b-mlx` for extraction and answers, `embeddinggemma-2:latest` for embeddings.
 - **Stack:** FastAPI REST backend, React + Vite UI.
 
 ## Prerequisites
@@ -46,7 +46,7 @@ uv venv .venv --python 3.12 && uv pip install -r backend/requirements.txt
 # or: python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt
 (cd frontend && npm ci && npm run build)
 cp backend/.env.example backend/.env    # then set NEO4J_PASSWORD
-ollama pull gemma4:12b && ollama pull embeddinggemma:300m
+ollama pull gemma4:e4b-mlx && ollama pull embeddinggemma-2:latest
 cd backend && ../.venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
@@ -82,8 +82,8 @@ For each upload:
    in the graph, so new documents reuse the same labels. SimpleKGPipeline's built-in
    `schema="EXTRACTED"` mode would send the whole document in one prompt, which overflows a
    local model, so the app runs the same library component on a sample.
-2. **SimpleKGPipeline:** the pipeline loads the PDF, splits it into chunks of about 1,200
-   characters, and embeds each chunk with `embeddinggemma`. It then extracts entities and
+2. **SimpleKGPipeline:** the pipeline loads the PDF as Markdown (`pymupdf4llm`, so tables keep
+   their header row and columns), splits it into chunks of about 1,200 characters, and embeds each chunk with `embeddinggemma`. It then extracts entities and
    relationships per chunk with a legal extraction prompt, and writes everything to Neo4j.
 3. **Entity resolution:** entities with the same label and name are merged across all
    documents. A party named in two contracts therefore becomes one node linked to both.
@@ -102,10 +102,12 @@ All settings are in `backend/.env`. See `backend/.env.example` for the full list
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `NEO4J_URI` / `NEO4J_USERNAME` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | `neo4j://localhost:7687`, `neo4j`, –, `neo4j` | From Neo4j Desktop's connection details |
-| `LLM_MODEL` | `gemma4:12b` | Any Ollama chat model |
-| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` | `embeddinggemma:300m` / `768` | Must match a pulled model name exactly (`ollama list`). Changing the model after ingesting requires dropping the `chunk_embeddings` index and re-ingesting |
+| `LLM_MODEL` | `gemma4:e4b-mlx` | Any Ollama chat model |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` | `embeddinggemma-2:latest` / `768` | Must match a pulled model name exactly (`ollama list`). Changing the model after ingesting requires dropping the `chunk_embeddings` index and re-ingesting |
 | `OLLAMA_NUM_CTX` | `16384` | Context window for both extraction and chat |
 | `OLLAMA_THINK` | `false` | Gemma 4 thinking mode (slower; not useful for JSON extraction) |
+| `OLLAMA_TIMEOUT_SECONDS` | `900` | Seconds to wait for a chat answer |
+| `EXTRACTION_MAX_TOKENS` / `EXTRACTION_TIMEOUT_SECONDS` | `4096` / `180` | Limits per extraction call. A chunk that times out is skipped (logged as a warning) so one looping generation cannot fail or stall a whole document. After 3 timeouts in a row the job fails |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1200` / `150` | Characters |
 | `EXTRACTION_CONCURRENCY` | `2` | Parallel LLM calls per document |
 | `RETRIEVAL_TOP_K` | `6` | Chunks retrieved per question |
@@ -143,8 +145,10 @@ Interactive docs are at <http://localhost:8000/docs>.
 | --- | --- |
 | Neo4j pill is red | Start the DBMS in Neo4j Desktop. Check `NEO4J_URI` and `NEO4J_PASSWORD` in `backend/.env`. |
 | APOC pill is red | Neo4j Desktop → your DBMS → Plugins → install APOC, then restart the DBMS. Ingestion needs it. |
-| LLM / Embeddings pill is red | `ollama pull gemma4:12b` and `ollama pull embeddinggemma:300m`. The names in `backend/.env` must match `ollama list` exactly. |
+| LLM / Embeddings pill is red | `ollama pull gemma4:e4b-mlx` and `ollama pull embeddinggemma-2:latest`. The names in `backend/.env` must match `ollama list` exactly. |
 | `setup.sh` says "invalid model name" | `LLM_MODEL` or `EMBEDDING_MODEL` in `backend/.env` contains a space, quote or hidden character. The script prints the exact value it read. |
+| A document shows an orange "chunk(s) timed out and were skipped" note | The model stalled on some passages (limits: `EXTRACTION_TIMEOUT_SECONDS`, `EXTRACTION_MAX_TOKENS`). The document is usable, but entities from those passages are missing. Re-ingesting may fix it. The note is kept in memory only, so it disappears when the server restarts. |
+| `ollama ps` shows a smaller context than `OLLAMA_NUM_CTX` | Ollama's MLX runner keeps the context size from whichever app loaded the model first. Ingestion detects this, reloads the model with your setting, and logs a warning. |
 | "No text found in the PDF" | The PDF is scanned images. Run OCR on it first (e.g. `ocrmypdf in.pdf out.pdf`). |
 | Few entities extracted | Some chunks may have produced invalid JSON and were skipped. See the backend log. A smaller `CHUNK_SIZE` can help. |
 | Answers are slow | Each follow-up question makes two LLM calls (history summary and answer). The first call after idle also loads the model. |

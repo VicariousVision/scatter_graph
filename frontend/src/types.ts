@@ -24,6 +24,7 @@ export interface DocumentInfo {
   status: DocumentStatus
   stage: string | null
   error: string | null
+  warning: string | null
   chunks: number
   entities: number
 }

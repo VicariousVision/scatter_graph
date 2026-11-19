@@ -11,15 +11,15 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
 import neo4j
-from neo4j_graphrag.components.data_loader import PdfLoader
 from neo4j_graphrag.components.schema import GraphSchema, SchemaFromTextExtractor
 from neo4j_graphrag.components.text_splitters.fixed_size_splitter import FixedSizeSplitter
 from neo4j_graphrag.experimental.pipeline.kg_builder import SimpleKGPipeline
 from neo4j_graphrag.experimental.pipeline.notification import Event, EventType
 from neo4j_graphrag.llm import LLMInterface
 
-from .clients import make_document_embedder, make_extraction_llm
+from .clients import ensure_model_context, make_document_embedder, make_extraction_llm
 from .config import Settings
+from .loaders import MarkdownPdfLoader
 from .prompts import RESERVED_LABELS, LegalERExtractionTemplate, LegalSchemaExtractionTemplate
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,7 @@ class Job:
     status: str = "queued"  # queued | processing | done | failed
     stage: str = "Waiting in queue"
     error: Optional[str] = None
+    warning: Optional[str] = None  # job finished, but with gaps (skipped chunks)
     finished_at: Optional[str] = None
 
     def metadata(self) -> dict[str, str]:
@@ -207,13 +208,16 @@ async def ingest_pdf(
 ) -> dict[str, int]:
     """Parse one PDF and merge its entities and relationships into the graph."""
     on_stage("Reading PDF")
-    loaded = await PdfLoader().run(filepath=str(path))
+    loader = MarkdownPdfLoader()
+    loaded = await loader.run(filepath=str(path))
     if not loaded.text.strip():
         raise IngestionError("No text found in the PDF. Scanned (image-only) PDFs need OCR first.")
 
-    llm = make_extraction_llm(s)
+    on_stage("Loading model")
+    await asyncio.to_thread(ensure_model_context, s)
     on_stage("Extracting schema")
-    schema = await extract_schema(llm, driver, s, loaded.text)
+    schema = await extract_schema(make_extraction_llm(s), driver, s, loaded.text)
+    llm = make_extraction_llm(s, skip_timeouts=True)  # per-chunk extraction: skip a stuck chunk
 
     kg_builder = SimpleKGPipeline(
         llm=llm,
@@ -221,6 +225,7 @@ async def ingest_pdf(
         embedder=make_document_embedder(s),
         schema=schema,
         from_file=True,
+        file_loader=loader,  # same instance, so the PDF is converted only once
         text_splitter=FixedSizeSplitter(chunk_size=s.chunk_size, chunk_overlap=s.chunk_overlap),
         prompt_template=LegalERExtractionTemplate(),
         perform_entity_resolution=True,
@@ -244,6 +249,12 @@ async def ingest_pdf(
         _DOCUMENT_COUNTS, id=metadata["documentId"], database_=s.neo4j_database
     )
     counts = {"chunks": records[0]["chunks"], "entities": records[0]["entities"]} if records else {}
+    counts["skipped"] = llm.skipped_calls
+    if llm.skipped_calls:
+        logger.warning(
+            "%s: %d of %s chunks timed out and were skipped, so some entities are missing",
+            path.name, llm.skipped_calls, counts.get("chunks", "?"),
+        )
     if not counts.get("chunks"):
         raise IngestionError("The pipeline finished but no chunks were written to Neo4j.")
     return counts
@@ -337,6 +348,7 @@ class IngestionService:
                 "status": "done",
                 "stage": None,
                 "error": None,
+                "warning": None,
                 "chunks": r["chunks"],
                 "entities": r["entities"],
             }
@@ -375,4 +387,9 @@ class IngestionService:
         else:
             logger.info("Ingested %s: %s", job.file_name, counts)
             job.status, job.stage = "done", None
+            if counts.get("skipped"):
+                job.warning = (
+                    f"{counts['skipped']} chunk(s) timed out and were skipped. "
+                    "Some entities from those passages are missing."
+                )
         job.finished_at = _now()

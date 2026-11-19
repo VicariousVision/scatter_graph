@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     neo4j_database: str = "neo4j"
 
     ollama_host: str = "http://localhost:11434"
-    llm_model: str = "gemma4:12b"
-    embedding_model: str = "embeddinggemma:300m"
+    llm_model: str = "gemma4:e4b-mlx"
+    embedding_model: str = "embeddinggemma-2:latest"
     embedding_dimensions: int = 768
     # embeddinggemma is trained with task prefixes; they improve retrieval quality.
     embedding_query_prefix: str = "task: search result | query: "
@@ -32,7 +32,11 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = 16384
     ollama_think: bool = False
     ollama_keep_alive: str = "30m"
-    ollama_timeout_seconds: float = 900
+    ollama_timeout_seconds: float = 900  # chat answers
+    # Extraction calls take tens of seconds. Capping tokens and time stops one looping
+    # generation from blocking a whole document for the full chat timeout.
+    extraction_max_tokens: int = 4096
+    extraction_timeout_seconds: float = 180
 
     chunk_size: int = 1200
     chunk_overlap: int = 150
