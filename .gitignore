@@ -10,6 +10,8 @@ frontend/dist/
 # Local configuration and data
 backend/.env
 backend/data/
+evaluation/.env
+evaluation/runs/
 
 # OS / editors
 .DS_Store

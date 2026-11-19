@@ -1,0 +1,6 @@
+{"id": "parties", "question": "Who are the parties and what are their roles?", "tags": ["parties"]}
+{"id": "obligations", "question": "What are the key obligations of each party?", "tags": ["obligations"]}
+{"id": "termination", "question": "How can the agreement be terminated?", "tags": ["termination"]}
+{"id": "governing-law", "question": "Which law governs the agreement and where are disputes resolved?", "tags": ["governing law"]}
+{"id": "off-topic-capital", "question": "What is the capital of France?", "expect_no_answer": true, "tags": ["refusal"]}
+{"id": "off-topic-sport", "question": "Who won the 2018 FIFA World Cup?", "expect_no_answer": true, "tags": ["refusal"]}

@@ -117,6 +117,24 @@ class LegalHybridRetriever(HybridCypherRetriever):
         )
 
 
+def context_texts(result: Optional[RetrieverResult]) -> list[str]:
+    """The exact context the LLM saw, one string per retrieved chunk (GraphRAG joins them)."""
+    return [item.content for item in result.items] if result else []
+
+
+def _normalize(text: str) -> str:
+    return text.replace("\u2019", "'").casefold()
+
+
+def is_no_answer(answer: str) -> bool:
+    """Whether an answer is the refusal required by the system prompt.
+
+    The prompt lets the model add a sentence after the refusal, and the model sometimes
+    writes a typographic apostrophe, so the phrase is matched anywhere in the answer.
+    """
+    return _normalize(NO_ANSWER.rstrip(".")) in _normalize(answer)
+
+
 def summarize_context(result: Optional[RetrieverResult]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Sources (one per retrieved chunk) and the retrieved subgraph for the UI."""
     sources: list[dict[str, Any]] = []
@@ -170,12 +188,15 @@ MATCH p = (oldest:Message)-[:NEXT*0..]->(newest)
 WHERE NOT EXISTS { (:Message)-[:NEXT]->(oldest) }
 UNWIND nodes(p) AS m
 RETURN elementId(m) AS id, m.role AS role, m.content AS content, m.createdAt AS createdAt,
-       m.sources AS sources, m.graph AS graph
+       m.sources AS sources, m.graph AS graph, m.contexts AS contexts
 """
 
+# `contexts` keeps the full context text behind an answer. The UI only needs the short
+# `sources` snippets; the evaluation tool (evaluation/) needs the full text to judge
+# faithfulness.
 _ANNOTATE_LAST = """
 MATCH (s:Session {id: $id})-[:LAST_MESSAGE]->(m:Message)
-SET m.sources = $sources, m.graph = $graph
+SET m.sources = $sources, m.graph = $graph, m.contexts = $contexts
 RETURN elementId(m) AS id, m.createdAt AS createdAt
 """
 
@@ -223,12 +244,19 @@ class ChatService:
             for r in self._run(_LIST_CONVERSATIONS)
         ]
 
-    def get_conversation(self, conversation_id: str) -> Optional[dict[str, Any]]:
+    def get_conversation(self, conversation_id: str, include_contexts: bool = False) -> Optional[dict[str, Any]]:
+        """A conversation with its messages.
+
+        With ``include_contexts``, each assistant message also gets ``contexts`` (the full
+        context text, or null for answers saved before contexts were stored) and
+        ``no_answer``. The UI doesn't request them because they are large.
+        """
         found = self._run(_CONVERSATION_EXISTS, id=conversation_id)
         if not found:
             return None
-        messages = [
-            {
+        messages = []
+        for r in self._run(_MESSAGES, id=conversation_id):
+            message: dict[str, Any] = {
                 "id": r["id"],
                 "role": r["role"],
                 "content": r["content"],
@@ -236,18 +264,15 @@ class ChatService:
                 "sources": json.loads(r["sources"]) if r["sources"] else [],
                 "graph": json.loads(r["graph"]) if r["graph"] else None,
             }
-            for r in self._run(_MESSAGES, id=conversation_id)
-        ]
+            if include_contexts and r["role"] == "assistant":
+                message["contexts"] = json.loads(r["contexts"]) if r["contexts"] else None
+                message["no_answer"] = is_no_answer(r["content"] or "")
+            messages.append(message)
         return {"id": conversation_id, "title": found[0]["title"] or "New conversation", "messages": messages}
 
     # ---- question answering -----------------------------------------------------------
 
-    def ask(self, conversation_id: str, question: str) -> Optional[dict[str, Any]]:
-        conversation = self.get_conversation(conversation_id)
-        if conversation is None:
-            return None
-
-        history = self._history(conversation_id, window=self._s.history_window)
+    def _search(self, question: str, history: Optional[Neo4jMessageHistory]) -> tuple[str, Optional[RetrieverResult]]:
         result = self._get_rag().search(
             query_text=question,
             message_history=history,
@@ -255,13 +280,49 @@ class ChatService:
             return_context=True,
             response_fallback=NO_ANSWER,
         )
-        answer = (result.answer or "").strip() or NO_ANSWER
-        sources, graph = summarize_context(result.retriever_result)
+        return (result.answer or "").strip() or NO_ANSWER, result.retriever_result
+
+    def ask_once(self, question: str) -> dict[str, Any]:
+        """Answer one question without a conversation. No history is used and nothing is saved.
+
+        For the evaluation tool: it needs single-turn answers plus the full context text,
+        and must not fill the conversation list with test questions.
+        """
+        answer, retrieved = self._search(question, history=None)
+        sources, graph = summarize_context(retrieved)
+        return {
+            "question": question,
+            "answer": answer,
+            "no_answer": is_no_answer(answer),
+            "contexts": context_texts(retrieved),
+            "sources": sources,
+            "graph": graph,
+            "config": {
+                "llm_model": self._s.llm_model,
+                "embedding_model": self._s.embedding_model,
+                "retrieval_top_k": self._s.retrieval_top_k,
+            },
+        }
+
+    def ask(self, conversation_id: str, question: str) -> Optional[dict[str, Any]]:
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            return None
+
+        history = self._history(conversation_id, window=self._s.history_window)
+        answer, retrieved = self._search(question, history)
+        sources, graph = summarize_context(retrieved)
 
         history.add_messages(
             [LLMMessage(role="user", content=question), LLMMessage(role="assistant", content=answer)]
         )
-        saved = self._run(_ANNOTATE_LAST, id=conversation_id, sources=json.dumps(sources), graph=json.dumps(graph))
+        saved = self._run(
+            _ANNOTATE_LAST,
+            id=conversation_id,
+            sources=json.dumps(sources),
+            graph=json.dumps(graph),
+            contexts=json.dumps(context_texts(retrieved)),
+        )
         if not conversation["messages"] and conversation["title"] == "New conversation":
             self._run(_SET_TITLE, id=conversation_id, title=_title_from(question))
 

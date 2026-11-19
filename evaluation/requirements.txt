@@ -1,0 +1,9 @@
+# Evaluation tool dependencies (Python 3.12 or 3.13). Kept apart from backend/requirements.txt:
+# they are installed into evaluation/.venv by evaluation/setup.sh, never into the app's .venv.
+# Versions are pinned exactly.
+ragas==0.4.4               # evaluation metrics (faithfulness, answer relevancy, context precision/recall, ...)
+streamlit==1.67.0          # dashboard
+altair==6.3.0              # charts (Streamlit's own chart library)
+pandas==3.1.1              # tables in the dashboard
+httpx==0.28.1              # calls to the app's REST API and to Ollama
+pydantic-settings==2.16.3  # evaluation/.env

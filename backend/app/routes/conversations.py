@@ -26,8 +26,10 @@ def create_conversation(request: Request, body: Optional[NewConversation] = None
 
 
 @router.get("/conversations/{conversation_id}")
-def get_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
-    conversation = request.app.state.chat.get_conversation(conversation_id)
+def get_conversation(request: Request, conversation_id: str, include_contexts: bool = False) -> dict[str, Any]:
+    """A conversation with its messages. `include_contexts=true` adds the full context text
+    and a `no_answer` flag to each answer (used by the evaluation tool)."""
+    conversation = request.app.state.chat.get_conversation(conversation_id, include_contexts=include_contexts)
     if conversation is None:
         raise HTTPException(404, "Conversation not found.")
     return conversation

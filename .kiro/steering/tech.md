@@ -31,7 +31,14 @@ npm run dev                   # Vite only
 # Scripts (from repo root)
 .venv/bin/python backend/scripts/ingest_pdf.py path/to/file.pdf
 .venv/bin/python backend/scripts/smoke_test.py --pdf path/to/file.pdf --question "Who are the parties?"
+
+# Evaluation tool (separate venv in evaluation/.venv; Ragas 0.4.4, Streamlit, Altair)
+bash evaluation/setup.sh      # evaluation/.venv, evaluation/.env, judge model pulls
+bash evaluation/start.sh      # dashboard at http://localhost:8501 (needs the app running to start runs)
+cd evaluation && .venv/bin/python -m ragas_eval check --judge-call
 ```
+
+Evaluation conventions: Ragas metrics come from `ragas.metrics.collections` and are graded by `OllamaJudge`/`OllamaEmbedder` in `evaluation/ragas_eval/judge.py` (Ollama's native API, so `num_ctx` and `think` can be set). Settings use the `EVAL_` prefix in `evaluation/.env`. Keep Ragas imports out of modules the dashboard loads (`clients`, `metrics`, `runs`, `testsets`, `charts`, `runner`).
 
 There is no unit test suite or linter configured. `smoke_test.py` is the end-to-end check and needs a running server, Neo4j and Ollama. For frontend changes, `npm run build` must pass.
 

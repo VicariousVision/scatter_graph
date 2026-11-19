@@ -125,8 +125,9 @@ Interactive docs are at <http://localhost:8000/docs>.
 | GET | `/api/graph?document_id=&types=&limit=500` | Entity graph for the UI |
 | GET | `/api/graph/meta` | Entity types and documents, for filters |
 | GET/POST | `/api/conversations` | List / create conversations |
-| GET | `/api/conversations/{id}` | A conversation with its messages |
+| GET | `/api/conversations/{id}?include_contexts=false` | A conversation with its messages. `include_contexts=true` adds each answer's full context text and a `no_answer` flag |
 | POST | `/api/conversations/{id}/messages` | Ask a question (`{"content": "..."}`); returns the answer, sources and subgraph |
+| POST | `/api/ask` | Ask one question outside any conversation (`{"question": "..."}`), with no history and nothing saved. Returns the answer, `no_answer`, the full `contexts`, sources, subgraph and model settings. Used by the evaluation tool |
 
 ## Scripts
 
@@ -138,6 +139,23 @@ Interactive docs are at <http://localhost:8000/docs>.
 .venv/bin/python backend/scripts/smoke_test.py --pdf path/to/contract.pdf \
   --question "Who are the parties to the agreement?"
 ```
+
+## Evaluating answer quality (Ragas)
+
+`evaluation/` holds a separate tool that grades the app's answers with [Ragas](https://docs.ragas.io/)
+metrics (faithfulness, answer relevancy, context precision and recall, factual correctness),
+plus checks for refusals and citations. A local Ollama model is the judge. It has its own
+virtualenv and a Streamlit dashboard with charts at <http://localhost:8501>, and talks to the
+app only through the REST API.
+
+```bash
+bash evaluation/setup.sh     # once
+bash evaluation/start.sh     # with the app running
+```
+
+It evaluates either a test set of questions (with optional reference answers) or the answers
+already in the chat history. Every answer stores the full context the model saw, so it can be
+checked for faithfulness later. See [evaluation/README.md](evaluation/README.md).
 
 ## Troubleshooting
 

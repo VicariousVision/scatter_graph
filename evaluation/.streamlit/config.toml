@@ -1,0 +1,12 @@
+# Streamlit settings for the evaluation dashboard (read when started from evaluation/).
+
+[server]
+# Local only, like the app: there is no authentication.
+address = "127.0.0.1"
+port = 8501
+# No first-run e-mail prompt and no automatic browser tab (start.sh opens one).
+headless = true
+
+[browser]
+# No usage statistics: everything stays on this machine.
+gatherUsageStats = false

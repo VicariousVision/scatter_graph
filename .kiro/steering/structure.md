@@ -22,7 +22,13 @@
 │       ├── health.py      # Neo4j/APOC/index/Ollama/model checks
 │       ├── prompts.py     # Legal extraction prompts, RAG template, NO_ANSWER, RESERVED_LABELS
 │       ├── utils.py       # to_jsonable, public_properties, to_fulltext_query
-│       └── routes/        # Thin routers (health, documents, graph, conversations) under /api
+│       └── routes/        # Thin routers (health, documents, graph, conversations, ask) under /api
+├── evaluation/            # Separate Ragas evaluation tool: own .venv, requirements, .env, README
+│   ├── dashboard.py       # Streamlit dashboard (Results, Compare runs, New evaluation, Test sets)
+│   ├── ragas_eval/        # clients (app API, Ollama), judge (Ollama-backed Ragas LLM/embeddings),
+│   │                      # metrics, scoring, runner, runs (storage), testsets, charts, CLI (__main__)
+│   ├── testsets/          # JSONL test sets (tracked)
+│   └── runs/              # Evaluation results (git-ignored)
 └── frontend/
     ├── package.json, package-lock.json, vite.config.ts, tsconfig*.json
     ├── requirements.txt   # Human-readable dependency summary (not used by tools)
@@ -43,3 +49,4 @@
 - **Graph model:** `(:Document)<-[:FROM_DOCUMENT]-(:Chunk)`, `(:Chunk)-[:NEXT_CHUNK]->(:Chunk)`, `(:__Entity__:<Label>)-[:FROM_CHUNK]->(:Chunk)`, `(:Session)-[:LAST_MESSAGE]->(:Message)`. The graph view shows only `__Entity__` nodes.
 - **Adding an endpoint:** create or extend a router in `routes/`, register it in `routes/__init__.py`, add the type to `frontend/src/types.ts` and a call to `frontend/src/api.ts`, and update the REST API table in `README.md`.
 - **Frontend:** `App.tsx` composes the panels. Server state goes through React Query. Components are in `src/components/`, one per file, PascalCase.
+- **Evaluation:** `evaluation/` never imports backend code and never connects to Neo4j. It uses `POST /api/ask` (stateless, nothing saved) and `GET /api/conversations/{id}?include_contexts=true`. Each assistant `Message` stores `contexts` (the full context text the LLM saw) for this. The endpoints serve the evaluation tool, not the UI, so they have no entries in `frontend/src/api.ts`.
