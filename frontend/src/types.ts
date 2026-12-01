@@ -14,7 +14,8 @@ export interface Health {
   }
 }
 
-export type DocumentStatus = 'queued' | 'processing' | 'done' | 'failed'
+// incomplete: stopped part way. Its chunks are searchable and uploading it again resumes it.
+export type DocumentStatus = 'queued' | 'processing' | 'done' | 'incomplete' | 'failed'
 
 export interface DocumentInfo {
   id: string

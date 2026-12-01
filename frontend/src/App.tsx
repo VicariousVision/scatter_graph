@@ -42,7 +42,11 @@ export default function App() {
   })
   // Changes whenever a document finishes ingesting, so graph views refresh.
   const graphVersion = useMemo(
-    () => (documents.data ?? []).filter((d) => d.status === 'done').map((d) => `${d.id}:${d.entities}`).join('|'),
+    () =>
+      (documents.data ?? [])
+        .filter((d) => d.status === 'done' || d.status === 'incomplete')
+        .map((d) => `${d.id}:${d.entities}`)
+        .join('|'),
     [documents.data],
   )
   const meta = useQuery({ queryKey: ['graph-meta', graphVersion], queryFn: api.graphMeta })
@@ -145,7 +149,8 @@ export default function App() {
 
   const failing = CHAT_REQUIREMENTS.map((k) => health.data?.components[k]).find((c) => c && !c.ok)
   const canAsk = !!health.data && !failing
-  const hasDocuments = (documents.data ?? []).some((d) => d.status === 'done')
+  // Chunks are searchable as soon as they are written, before entity extraction finishes.
+  const hasDocuments = (documents.data ?? []).some((d) => d.chunks > 0)
   const blockedReason = health.error
     ? 'The API server is not reachable.'
     : failing

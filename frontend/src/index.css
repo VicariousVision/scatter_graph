@@ -114,6 +114,7 @@ h2, h3, h4, p { margin: 0; }
 .badge { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; font-size: 11px; text-transform: capitalize; }
 .badge.done { background: var(--ok-soft); color: #166534; }
 .badge.processing { background: var(--warn-soft); color: #92400e; }
+.badge.incomplete { background: var(--warn-soft); color: #92400e; }
 .badge.queued { background: #f3f4f6; color: var(--muted); }
 .badge.failed { background: var(--bad-soft); color: #991b1b; }
 

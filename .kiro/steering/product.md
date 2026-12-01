@@ -3,7 +3,7 @@
 **Legal GraphRAG** is a local, single-user question-answering app for legal PDFs (contracts, judgments, statutes, etc.).
 
 - Each uploaded PDF is turned into a Neo4j knowledge graph of parties, agreements, clauses, obligations and similar entities. Entities with the same label and name are merged across documents.
-- Users chat with a local Gemma model (via Ollama). It answers **only** from the retrieved graph context and cites source file names and excerpts.
+- Users chat with a local model (Qwen 2.5 by default, via Ollama). It answers **only** from the retrieved graph context and cites source file names and excerpts.
 - The UI shows an upload panel, a chat, and a graph view (per-answer subgraph and the full graph).
 
 ## Product rules to preserve

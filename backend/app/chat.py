@@ -16,6 +16,7 @@ from neo4j_graphrag.types import LLMMessage, RawSearchResult, RetrieverResult, R
 
 from .clients import make_chat_llm, make_query_embedder
 from .config import FULLTEXT_INDEX_NAME, VECTOR_INDEX_NAME, Settings
+from .model_log import call_context
 from .prompts import LEGAL_RAG_TEMPLATE, NO_ANSWER
 from .utils import public_properties, to_fulltext_query, to_jsonable
 
@@ -288,7 +289,8 @@ class ChatService:
         For the evaluation tool: it needs single-turn answers plus the full context text,
         and must not fill the conversation list with test questions.
         """
-        answer, retrieved = self._search(question, history=None)
+        with call_context(conversation="none (POST /api/ask)"):
+            answer, retrieved = self._search(question, history=None)
         sources, graph = summarize_context(retrieved)
         return {
             "question": question,
@@ -310,7 +312,8 @@ class ChatService:
             return None
 
         history = self._history(conversation_id, window=self._s.history_window)
-        answer, retrieved = self._search(question, history)
+        with call_context(conversation=conversation_id):
+            answer, retrieved = self._search(question, history)
         sources, graph = summarize_context(retrieved)
 
         history.add_messages(

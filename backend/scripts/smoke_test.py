@@ -46,11 +46,11 @@ def main() -> int:
             while time.time() < deadline:
                 doc = next(d for d in api.get("/documents").json() if d["id"] == doc_id)
                 print(f"  {doc['status']}: {doc.get('stage') or ''}")
-                if doc["status"] in ("done", "failed"):
+                if doc["status"] in ("done", "incomplete", "failed"):
                     break
                 time.sleep(10)
             if doc["status"] != "done":
-                print(f"Ingestion did not finish: {doc.get('error')}")
+                print(f"Ingestion did not finish: {doc.get('error') or doc.get('warning')}")
                 return 1
             print(f"  {doc['chunks']} chunks, {doc['entities']} entities")
 

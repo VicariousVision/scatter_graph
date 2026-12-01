@@ -1,4 +1,4 @@
-"""Factories for the Neo4j driver, the Gemma LLM and the embedding model (all via Ollama)."""
+"""Factories for the Neo4j driver, the chat/extraction LLM and the embedding model (all via Ollama)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 import httpx
 import neo4j
@@ -16,46 +16,36 @@ from neo4j_graphrag.llm.ollama_llm import OllamaLLM
 from neo4j_graphrag.llm.types import LLMResponse
 
 from .config import Settings, get_settings
+from .model_log import LoggedAsyncClient, LoggedClient
 
 logger = logging.getLogger(__name__)
 
 # Gemma 4 may emit an empty thought block ("<|channel>thought\n<channel|>") before the
 # answer even with thinking disabled. Ollama normally strips it; this is a safety net.
+# The pattern never matches other models' output, so it is harmless for them.
 _THOUGHT_BLOCK = re.compile(r"^\s*<\|channel>\s*thought.*?<channel\|>\s*", re.DOTALL)
-
-# What a skipped chunk returns: the extractor parses it as "nothing found in this chunk".
-_EMPTY_GRAPH_JSON = '{"nodes": [], "relationships": []}'
-# If this many calls in a row time out, Ollama is stuck rather than one chunk being bad,
-# so the timeout is raised and the job fails instead of crawling through every chunk.
-MAX_CONSECUTIVE_SKIPS = 3
 
 
 class GemmaOllamaLLM(OllamaLLM):
-    """OllamaLLM with three fixes for local use.
+    """OllamaLLM with two fixes for local use.
 
     1. neo4j-graphrag 1.23's async path sends the whole ``model_params`` dict as Ollama
-       ``options``, so ``format``/``think``/``num_ctx`` are silently ignored. SimpleKGPipeline
-       only calls ``ainvoke``, so we route it through the (correct) sync path in a thread.
+       ``options``, so ``format``/``think``/``num_ctx`` are silently ignored. The entity
+       extractor only calls ``ainvoke``, so we route it through the (correct) sync path in
+       a thread.
     2. An optional cap on concurrent calls, so extraction doesn't flood a laptop GPU.
-    3. With ``skip_timeouts``, a call that times out returns an empty graph instead of
-       raising. A local model can loop on one chunk (JSON mode has no length limit of its
-       own), and ``on_error="IGNORE"`` in the pipeline only covers unparseable output, not
-       a timeout, so one stuck chunk would otherwise fail the whole document.
+
+    Timeouts are raised as ``httpx.TimeoutException``. Ingestion catches them per chunk.
     """
 
     def __init__(
         self,
         *args: Any,
         max_concurrency: Optional[int] = None,
-        skip_timeouts: bool = False,
         **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(max_concurrency) if max_concurrency else None
-        self._skip_timeouts = skip_timeouts
-        self._skip_lock = threading.Lock()
-        self._consecutive_skips = 0
-        self.skipped_calls = 0
 
     def _call(
         self,
@@ -78,22 +68,7 @@ class GemmaOllamaLLM(OllamaLLM):
         response_format: Any = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        try:
-            response = self._call(input, message_history, system_instruction, response_format, **kwargs)
-        except httpx.TimeoutException:
-            if not self._skip_timeouts:
-                raise
-            with self._skip_lock:
-                self.skipped_calls += 1
-                self._consecutive_skips += 1
-                stuck = self._consecutive_skips >= MAX_CONSECUTIVE_SKIPS
-            if stuck:
-                logger.error("%d model calls in a row timed out; giving up on this document", MAX_CONSECUTIVE_SKIPS)
-                raise
-            logger.warning("Model call timed out; skipping this chunk (%d skipped so far)", self.skipped_calls)
-            return LLMResponse(content=_EMPTY_GRAPH_JSON)
-        with self._skip_lock:
-            self._consecutive_skips = 0
+        response = self._call(input, message_history, system_instruction, response_format, **kwargs)
         cleaned = _THOUGHT_BLOCK.sub("", response.content or "", count=1)
         return LLMResponse(content=cleaned, usage=response.usage)
 
@@ -111,7 +86,7 @@ class GemmaOllamaLLM(OllamaLLM):
 
 
 class PrefixedOllamaEmbeddings(OllamaEmbeddings):
-    """OllamaEmbeddings that prepends embeddinggemma's task prefix to every text."""
+    """OllamaEmbeddings that prepends the embedding model's task prefix to every text."""
 
     def __init__(self, model: str, prefix: str = "", **kwargs: Any) -> None:
         super().__init__(model=model, **kwargs)
@@ -166,7 +141,10 @@ def ensure_model_context(s: Settings) -> None:
 
 
 def _model_params(
-    s: Settings, temperature: float, json_output: bool, max_tokens: int | None = None
+    s: Settings,
+    temperature: float,
+    output_format: str | dict[str, Any] | None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     options: dict[str, Any] = {"temperature": temperature, "num_ctx": s.ollama_num_ctx}
     if max_tokens:
@@ -176,49 +154,76 @@ def _model_params(
         "keep_alive": s.ollama_keep_alive,
         "think": s.ollama_think,
     }
-    if json_output:
-        params["format"] = "json"
+    if output_format:
+        params["format"] = output_format
     return params
 
 
-def make_extraction_llm(s: Settings | None = None, skip_timeouts: bool = False) -> GemmaOllamaLLM:
+_Model = TypeVar("_Model", GemmaOllamaLLM, PrefixedOllamaEmbeddings)
+
+
+def _with_call_log(model: _Model, s: Settings, purpose: str, **client_kwargs: Any) -> _Model:
+    """With LOG_MODEL_CALLS, swap the model's Ollama client for one that logs every call.
+
+    The library talks to Ollama only through ``client`` (and ``async_client`` for document
+    embeddings), so the log sees the exact request and Ollama's full reply. ``client_kwargs``
+    must match what the model was built with (host, timeout).
+    """
+    if s.log_model_calls:
+        model.client = LoggedClient(s.model_log_path, purpose, **client_kwargs)
+        if isinstance(model, OllamaEmbeddings):
+            model.async_client = LoggedAsyncClient(s.model_log_path, purpose, **client_kwargs)
+    return model
+
+
+def make_extraction_llm(
+    s: Settings | None = None,
+    output_schema: dict[str, Any] | None = None,
+    purpose: str = "extraction",
+) -> GemmaOllamaLLM:
     """Deterministic, JSON-constrained LLM for schema and entity/relation extraction.
 
-    Output length and wait time are capped (a normal call is a few hundred tokens and tens
-    of seconds). Pass ``skip_timeouts=True`` for per-chunk extraction only: schema
-    extraction needs a real answer, so it must fail loudly instead of getting an empty graph.
+    ``output_schema`` (a JSON schema) makes Ollama constrain decoding to that shape instead
+    of to any JSON. Output length and wait time are capped (a normal call is a few hundred
+    tokens and tens of seconds), so one looping generation cannot block a document for long.
+    ``purpose`` labels this LLM's calls in the model call log.
     """
     s = s or get_settings()
-    return GemmaOllamaLLM(
+    llm = GemmaOllamaLLM(
         model_name=s.llm_model,
-        model_params=_model_params(s, temperature=0.0, json_output=True, max_tokens=s.extraction_max_tokens),
+        model_params=_model_params(
+            s, temperature=0.0, output_format=output_schema or "json", max_tokens=s.extraction_max_tokens
+        ),
         max_concurrency=s.extraction_concurrency,
-        skip_timeouts=skip_timeouts,
         host=s.ollama_host,
         timeout=s.extraction_timeout_seconds,
     )
+    return _with_call_log(llm, s, purpose, host=s.ollama_host, timeout=s.extraction_timeout_seconds)
 
 
 def make_chat_llm(s: Settings | None = None) -> GemmaOllamaLLM:
     """LLM used by GraphRAG for answers and for summarising the chat history."""
     s = s or get_settings()
-    return GemmaOllamaLLM(
+    llm = GemmaOllamaLLM(
         model_name=s.llm_model,
-        model_params=_model_params(s, temperature=s.chat_temperature, json_output=False),
+        model_params=_model_params(s, temperature=s.chat_temperature, output_format=None),
         host=s.ollama_host,
         timeout=s.ollama_timeout_seconds,
     )
+    return _with_call_log(llm, s, "chat", host=s.ollama_host, timeout=s.ollama_timeout_seconds)
 
 
 def make_document_embedder(s: Settings | None = None) -> PrefixedOllamaEmbeddings:
     s = s or get_settings()
-    return PrefixedOllamaEmbeddings(
+    embedder = PrefixedOllamaEmbeddings(
         model=s.embedding_model, prefix=s.embedding_document_prefix, host=s.ollama_host
     )
+    return _with_call_log(embedder, s, "document_embedding", host=s.ollama_host)
 
 
 def make_query_embedder(s: Settings | None = None) -> PrefixedOllamaEmbeddings:
     s = s or get_settings()
-    return PrefixedOllamaEmbeddings(
+    embedder = PrefixedOllamaEmbeddings(
         model=s.embedding_model, prefix=s.embedding_query_prefix, host=s.ollama_host
     )
+    return _with_call_log(embedder, s, "query_embedding", host=s.ollama_host)

@@ -14,8 +14,9 @@
 │   └── app/
 │       ├── main.py        # FastAPI app, lifespan, exception handlers, serves frontend/dist
 │       ├── config.py      # Settings (pydantic-settings), index name constants
-│       ├── clients.py     # Neo4j driver, Gemma LLM and embedding factories (Ollama workarounds)
-│       ├── ingest.py      # IngestionService: in-memory queue, schema extraction, SimpleKGPipeline
+│       ├── clients.py     # Neo4j driver, LLM and embedding factories (Ollama workarounds)
+│       ├── model_log.py   # LOG_MODEL_CALLS: logging Ollama clients, call_context tags (JSONL)
+│       ├── ingest.py      # IngestionService: in-memory queue, schema extraction, chunk-by-chunk writes, resume
 │       ├── chat.py        # ChatService: HybridCypherRetriever + GraphRAG, conversations, history
 │       ├── graph.py       # Read-only Cypher queries for the graph view
 │       ├── indexes.py     # Create/inspect vector and fulltext indexes
@@ -44,7 +45,7 @@
 ## Architecture
 - **Layering:** routes in `routes/` stay thin and delegate to services on `request.app.state` (`ingestion`, `chat`, `driver`, `settings`), which are created in the `lifespan` function in `main.py`. Business logic lives in the service modules, not in routes.
 - **Blocking work:** the Neo4j driver and neo4j-graphrag calls are synchronous. Call them from async routes with `run_in_threadpool`.
-- **Ingestion flow:** upload (validate type, size, `%PDF-` header, SHA-256 duplicate check) → queue → sample-based schema extraction → `SimpleKGPipeline` (load, split, embed, extract, write, resolve). One document at a time.
+- **Ingestion flow:** upload (validate type, size, `%PDF-` header, SHA-256 duplicate check) → queue → load → sample-based schema extraction → split, embed, write Document + Chunks → extract and write each chunk in its own transaction → resolve. Built from the library components `SimpleKGPipeline` uses, so progress is saved per chunk. Unfinished documents carry `__ingestStatus`/`__extractionSchema` (Document) and `__extracted` (Chunk); uploading the same file again resumes them. One document at a time.
 - **Query flow:** hybrid (vector + fulltext) search over `Chunk` → Cypher expansion to entities and relationships → LLM answers from that context only. The response includes sources and a subgraph.
 - **Graph model:** `(:Document)<-[:FROM_DOCUMENT]-(:Chunk)`, `(:Chunk)-[:NEXT_CHUNK]->(:Chunk)`, `(:__Entity__:<Label>)-[:FROM_CHUNK]->(:Chunk)`, `(:Session)-[:LAST_MESSAGE]->(:Message)`. The graph view shows only `__Entity__` nodes.
 - **Adding an endpoint:** create or extend a router in `routes/`, register it in `routes/__init__.py`, add the type to `frontend/src/types.ts` and a call to `frontend/src/api.ts`, and update the REST API table in `README.md`.

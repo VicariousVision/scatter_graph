@@ -22,16 +22,38 @@ setting() {
 }
 OLLAMA_URL="$(setting ollama_host)" || { echo "Could not read backend/.env (see the error above)."; exit 1; }
 
-# Start Ollama if it isn't running. Its parallelism matches the extraction concurrency.
-if ! curl -fsS "${OLLAMA_URL}/api/version" >/dev/null 2>&1; then
-  if command -v ollama >/dev/null 2>&1; then
-    echo "Starting Ollama..."
-    mkdir -p backend/data
-    OLLAMA_NUM_PARALLEL="$(setting extraction_concurrency)" nohup ollama serve >backend/data/ollama.log 2>&1 &
-    for _ in $(seq 1 20); do curl -fsS "${OLLAMA_URL}/api/version" >/dev/null 2>&1 && break; sleep 0.5; done
-  else
-    echo "Warning: Ollama is not running at ${OLLAMA_URL}. The status bar will show it as offline."
-  fi
+# Ollama runs one request per model at a time unless OLLAMA_NUM_PARALLEL says otherwise (the
+# llama.cpp runner defaults to 1, the MLX runner picks a cautious value itself), so parallel
+# extraction calls would only queue. Keep it equal to EXTRACTION_CONCURRENCY.
+PARALLEL="$(setting extraction_concurrency)"
+ollama_up() { curl -fsS "${OLLAMA_URL}/api/version" >/dev/null 2>&1; }
+wait_for_ollama() { for _ in $(seq 1 40); do ollama_up && return 0; sleep 0.5; done; return 1; }
+
+if ollama_up; then
+  # The macOS app reads its environment from launchd, and launchd forgets it on reboot. Only
+  # a local Ollama.app is restarted; a server started some other way is left alone.
+  case "$OLLAMA_URL" in
+    *://localhost*|*://127.0.0.1*)
+      if [ "$(uname)" = Darwin ] && pgrep -qf '/Ollama\.app/' &&
+         [ "$(launchctl getenv OLLAMA_NUM_PARALLEL)" != "$PARALLEL" ]; then
+        echo "Restarting the Ollama app with OLLAMA_NUM_PARALLEL=${PARALLEL} (= EXTRACTION_CONCURRENCY)..."
+        launchctl setenv OLLAMA_NUM_PARALLEL "$PARALLEL"
+        # The app cancels an AppleScript "quit" (error -128); SIGTERM makes it quit cleanly
+        # and stop its server.
+        pkill -TERM -f '/Ollama\.app/Contents/MacOS/Ollama' || true
+        for _ in $(seq 1 20); do pgrep -qf '/Ollama\.app/' || break; sleep 0.5; done
+        open -a Ollama
+        wait_for_ollama || echo "Warning: Ollama did not come back at ${OLLAMA_URL}. Open the Ollama app."
+      fi
+      ;;
+  esac
+elif command -v ollama >/dev/null 2>&1; then
+  echo "Starting Ollama..."
+  mkdir -p backend/data
+  OLLAMA_NUM_PARALLEL="$PARALLEL" nohup ollama serve >backend/data/ollama.log 2>&1 &
+  wait_for_ollama || true
+else
+  echo "Warning: Ollama is not running at ${OLLAMA_URL}. The status bar will show it as offline."
 fi
 
 # A single uvicorn worker: the ingestion queue lives in this process.

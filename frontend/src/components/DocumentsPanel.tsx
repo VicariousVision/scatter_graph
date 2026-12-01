@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { CircleAlert, CircleCheck, Clock, FileText, LoaderCircle, Upload, X } from 'lucide-react'
+import { CircleAlert, CircleCheck, CircleDashed, Clock, FileText, LoaderCircle, Upload, X } from 'lucide-react'
 import { useState } from 'react'
 import { useDropzone } from 'react-dropzone'
 import { api } from '../api'
@@ -17,6 +17,7 @@ const STATUS_ICON = {
   queued: <Clock size={14} />,
   processing: <LoaderCircle size={14} className="spin" />,
   done: <CircleCheck size={14} />,
+  incomplete: <CircleDashed size={14} />,
   failed: <CircleAlert size={14} />,
 }
 
@@ -76,7 +77,8 @@ export function DocumentsPanel({ documents, loading, selectedId, onSelect }: Pro
         {loading && !documents && <li className="muted small">Loading…</li>}
         {documents?.length === 0 && <li className="muted small">No documents yet. Upload a PDF to build the knowledge graph.</li>}
         {documents?.map((doc) => {
-          const selectable = doc.status === 'done'
+          // Unfinished documents already have chunks and some entities, so they can be shown too.
+          const selectable = doc.status === 'done' || doc.status === 'incomplete'
           const selected = selectedId === doc.id
           return (
             <li
@@ -92,17 +94,17 @@ export function DocumentsPanel({ documents, loading, selectedId, onSelect }: Pro
                   <span className={`badge ${doc.status}`}>
                     {STATUS_ICON[doc.status]} {doc.status}
                   </span>
-                  {doc.status === 'done' && (
+                  {selectable && (
                     <span>
                       {doc.chunks} chunks · {doc.entities} entities
                     </span>
                   )}
-                  {doc.status !== 'done' && <span>{fileSize(doc.file_size)}</span>}
+                  {!selectable && <span>{fileSize(doc.file_size)}</span>}
                   <span className="muted">{timeAgo(doc.uploaded_at)}</span>
                 </div>
                 {doc.status === 'processing' && doc.stage && <div className="doc-stage">{doc.stage}…</div>}
-                {doc.status === 'done' && doc.warning && <div className="doc-warning">{doc.warning}</div>}
-                {doc.status === 'failed' && doc.error && <div className="doc-error">{doc.error}</div>}
+                {doc.warning && <div className="doc-warning">{doc.warning}</div>}
+                {doc.error && <div className="doc-error">{doc.error}</div>}
               </div>
             </li>
           )

@@ -2,9 +2,9 @@
 
 ## Backend (`backend/`)
 - Python 3.11–3.14, virtualenv at `.venv/` (repo root), FastAPI + Uvicorn, `pydantic-settings` for config.
-- `neo4j-graphrag[ollama]` (SimpleKGPipeline, HybridCypherRetriever, GraphRAG, Neo4jMessageHistory), `neo4j` driver, `ollama` client, `httpx`.
+- `neo4j-graphrag[ollama]` (KG builder components: loader, splitter, embedder, extractor, pruner, resolver; HybridCypherRetriever, GraphRAG, Neo4jMessageHistory), `neo4j` driver, `ollama` client, `httpx`.
 - Neo4j 5.18+ with the **APOC** plugin. Vector index `chunk_embeddings` and fulltext index `chunk_fulltext` on `Chunk` nodes.
-- Ollama models: `gemma4:e4b-mlx` (extraction and chat), `embeddinggemma-2:latest` (768-dim embeddings).
+- Ollama models: `qwen2.5:7b` (extraction and chat, llama.cpp runner), `nomic-embed-text:latest` (768-dim embeddings, needs the `search_query: ` / `search_document: ` prefixes). `start.sh` keeps Ollama's `OLLAMA_NUM_PARALLEL` equal to `EXTRACTION_CONCURRENCY`.
 - Dependencies are **pinned exactly** in `backend/requirements.txt`.
 
 ## Frontend (`frontend/`)

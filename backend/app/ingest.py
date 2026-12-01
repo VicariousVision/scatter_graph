@@ -1,40 +1,64 @@
-"""PDF ingestion: legal schema extraction, then SimpleKGPipeline, one document at a time."""
+"""PDF ingestion: legal schema extraction, then entities written to Neo4j chunk by chunk.
+
+Documents are processed one at a time. Progress is stored in the graph, so a document whose
+ingestion stops part way (crash, restart, Ollama failure) is resumed by uploading the same
+file again: only the chunks that are not done yet go to the model.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, TypeVar
 
+import httpx
 import neo4j
+from neo4j_graphrag.components.embedder import TextChunkEmbedder
+from neo4j_graphrag.components.entity_relation_extractor import LLMEntityRelationExtractor, fix_invalid_json
+from neo4j_graphrag.components.graph_pruning import GraphPruning
+from neo4j_graphrag.components.lexical_graph import LexicalGraphBuilder
+from neo4j_graphrag.components.resolver import SinglePropertyExactMatchResolver
 from neo4j_graphrag.components.schema import GraphSchema, SchemaFromTextExtractor
 from neo4j_graphrag.components.text_splitters.fixed_size_splitter import FixedSizeSplitter
-from neo4j_graphrag.experimental.pipeline.kg_builder import SimpleKGPipeline
-from neo4j_graphrag.experimental.pipeline.notification import Event, EventType
+from neo4j_graphrag.components.types import (
+    LexicalGraphConfig,
+    Neo4jGraph,
+    Neo4jNode,
+    Neo4jRelationship,
+    TextChunk,
+)
+from neo4j_graphrag.experimental.pipeline.exceptions import InvalidJSONError
 from neo4j_graphrag.llm import LLMInterface
+from neo4j_graphrag.neo4j_queries import upsert_node_query, upsert_relationship_query
+from neo4j_graphrag.utils.version_utils import (
+    get_version,
+    is_version_5_23_or_above,
+    is_version_5_24_or_above,
+)
+from pydantic import ValidationError
 
 from .clients import ensure_model_context, make_document_embedder, make_extraction_llm
 from .config import Settings
 from .loaders import MarkdownPdfLoader
+from .model_log import call_context
 from .prompts import RESERVED_LABELS, LegalERExtractionTemplate, LegalSchemaExtractionTemplate
 
 logger = logging.getLogger(__name__)
 
-# Human-readable stage for each SimpleKGPipeline component.
-PIPELINE_STAGES = {
-    "file_loader": "Reading PDF",
-    "splitter": "Splitting into chunks",
-    "chunk_embedder": "Embedding chunks",
-    "schema": "Applying schema",
-    "extractor": "Extracting entities and relationships",
-    "pruner": "Cleaning extracted graph",
-    "writer": "Writing to Neo4j",
-    "resolver": "Merging duplicate entities",
-}
+# If this many extraction calls in a row time out, Ollama is stuck rather than one chunk
+# being bad, so the job stops instead of crawling through every remaining chunk.
+MAX_CONSECUTIVE_TIMEOUTS = 3
+
+# Progress markers, present only while a document is unfinished (removed when it completes).
+# The "__" prefix keeps them out of API responses (see utils.public_properties).
+#   Document.__ingestStatus     "extracting" until every chunk has been processed
+#   Document.__extractionSchema the schema as JSON, so a resumed run uses the same types
+#   Chunk.__extracted           true once that chunk's entities are in the graph
 
 
 class IngestionError(Exception):
@@ -45,6 +69,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _resume_hint(extracted: int, total: int) -> str:
+    return f"Entities extracted from {extracted} of {total} chunks. Upload the same PDF again to continue."
+
+
 @dataclass
 class Job:
     id: str
@@ -53,10 +81,10 @@ class Job:
     file_hash: str
     file_size: int
     uploaded_at: str = field(default_factory=_now)
-    status: str = "queued"  # queued | processing | done | failed
+    status: str = "queued"  # queued | processing | done | incomplete | failed
     stage: str = "Waiting in queue"
     error: Optional[str] = None
-    warning: Optional[str] = None  # job finished, but with gaps (skipped chunks)
+    warning: Optional[str] = None  # job finished, but some chunks timed out
     finished_at: Optional[str] = None
 
     def metadata(self) -> dict[str, str]:
@@ -159,15 +187,14 @@ def tidy_schema(schema: GraphSchema) -> GraphSchema:
     )
 
 
-async def extract_schema(
-    llm: LLMInterface, driver: neo4j.Driver, s: Settings, text: str
-) -> Union[GraphSchema, str]:
+async def extract_schema(llm: LLMInterface, driver: neo4j.Driver, s: Settings, text: str) -> GraphSchema:
     """Automatic schema extraction on a sample of the document.
 
     SimpleKGPipeline's built-in ``schema="EXTRACTED"`` mode sends the *whole* document in
     one prompt, which overflows a local model's context window. We run the same library
     component on a sample instead, add legal guidance, and tell it which types the graph
-    already has, so every new document fits the existing graph.
+    already has, so every new document fits the existing graph. On failure the result is an
+    empty schema, which means schema-free extraction (the library's ``"FREE"`` mode).
     """
     extractor = SchemaFromTextExtractor(llm=llm, prompt_template=LegalSchemaExtractionTemplate())
     try:
@@ -176,9 +203,9 @@ async def extract_schema(
         schema = tidy_schema(schema)
     except Exception as exc:  # malformed JSON from the model, validation errors, ...
         logger.warning("Schema extraction failed (%s); continuing with schema-free extraction", exc)
-        return "FREE"
+        return GraphSchema.create_empty()
     if not schema.node_types:
-        return "FREE"
+        return GraphSchema.create_empty()
     logger.info(
         "Schema: nodes=%s relationships=%s",
         [n.label for n in schema.node_types],
@@ -188,8 +215,211 @@ async def extract_schema(
 
 
 # --------------------------------------------------------------------------------------
+# Entity extraction
+# --------------------------------------------------------------------------------------
+
+# Property values the model may emit. Arrays are left out: Neo4j only stores arrays whose
+# items share one type, so a mixed array would fail the chunk's write transaction.
+_PROPERTY_VALUE = {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "boolean"}]}
+
+# The shape of one chunk's answer, sent to Ollama as ``format``. With plain ``"json"`` the
+# model sometimes added keys next to "properties" (e.g. "description", or
+# "additional_properties" copied from the schema in the prompt), which the library's
+# Neo4jGraph model (extra="forbid") rejects. Constrained decoding rules that out.
+GRAPH_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "label": {"type": "string"},
+                    "properties": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],  # used for display and entity resolution
+                        "additionalProperties": _PROPERTY_VALUE,
+                    },
+                },
+                "required": ["id", "label", "properties"],
+                "additionalProperties": False,
+            },
+        },
+        "relationships": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string"},
+                    "start_node_id": {"type": "string"},
+                    "end_node_id": {"type": "string"},
+                    "properties": {"type": "object", "additionalProperties": _PROPERTY_VALUE},
+                },
+                "required": ["type", "start_node_id", "end_node_id", "properties"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["nodes", "relationships"],
+    "additionalProperties": False,
+}
+
+_Item = TypeVar("_Item", Neo4jNode, Neo4jRelationship)
+
+
+def _valid_items(items: Any, model: type[_Item], kind: str, chunk_index: int) -> list[_Item]:
+    """The items that validate as ``model``. The others are logged and dropped."""
+    if not isinstance(items, list):
+        items = []
+    valid: list[_Item] = []
+    rejected: list[tuple[Any, str]] = []
+    for item in items:
+        try:
+            valid.append(model.model_validate(item))
+        except ValidationError as exc:
+            err = exc.errors()[0]
+            rejected.append((item, f"{'.'.join(map(str, err['loc'])) or kind}: {err['msg']}"))
+    if rejected:
+        logger.warning(
+            "Chunk %d: dropped %d of %d %s with an invalid format (first: %s)",
+            chunk_index, len(rejected), len(items), kind, rejected[0][1],
+        )
+        logger.debug("Chunk %d: dropped %s: %s", chunk_index, kind, [item for item, _ in rejected])
+    return valid
+
+
+class LegalEntityRelationExtractor(LLMEntityRelationExtractor):
+    """Entity extractor that keeps the valid part of an answer.
+
+    The library validates a chunk's whole answer as one ``Neo4jGraph``, so one malformed
+    node or relationship discards every entity of the chunk. That can still happen with
+    constrained decoding when an answer is cut off at ``EXTRACTION_MAX_TOKENS``: json_repair
+    closes the brackets, but the last object is incomplete. Here each node and relationship
+    is validated on its own. Bad output never raises; it only drops entities.
+    """
+
+    async def extract_for_chunk(self, schema: GraphSchema, examples: str, chunk: TextChunk) -> Neo4jGraph:
+        prompt = self.prompt_template.format(
+            text=chunk.text, schema=schema.model_dump(exclude_none=True), examples=examples
+        )
+        with call_context(chunk=chunk.index):
+            result = await self.llm.ainvoke(prompt)
+        try:
+            data = json.loads(fix_invalid_json(result.content))
+        except (ValueError, InvalidJSONError):
+            logger.warning("Chunk %d: the model's answer is not JSON; no entities kept", chunk.index)
+            logger.debug("Chunk %d answer: %s", chunk.index, result.content)
+            return Neo4jGraph()
+        if not isinstance(data, dict):
+            data = {}
+        return Neo4jGraph(
+            nodes=_valid_items(data.get("nodes"), Neo4jNode, "nodes", chunk.index),
+            relationships=_valid_items(
+                data.get("relationships"), Neo4jRelationship, "relationships", chunk.index
+            ),
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Writing to Neo4j
+# --------------------------------------------------------------------------------------
+
+_LEXICAL_LABELS = LexicalGraphConfig().lexical_graph_node_labels
+
+_CLEAR_TMP_IDS = """
+UNWIND $ids AS id
+MATCH (n:__KGBuilder__ {__tmp_internal_id: id})
+SET n.__tmp_internal_id = NULL
+"""
+
+# Runs in the same transaction as a chunk's entities: links them to their chunk and marks
+# the chunk as done, so the entities and the "done" flag are committed together or not at all.
+_LINK_TO_CHUNK = """
+MATCH (:Document {documentId: $documentId})<-[:FROM_DOCUMENT]-(c:Chunk {index: $index})
+SET c.__extracted = true
+WITH c
+UNWIND $ids AS id
+MATCH (e:__KGBuilder__ {__tmp_internal_id: id})
+MERGE (e)-[:FROM_CHUNK]->(c)
+"""
+
+
+class GraphWriter:
+    """Writes one ``Neo4jGraph`` in a single transaction, using the library's own Cypher.
+
+    The library's ``Neo4jWriter`` commits nodes and relationships in separate transactions
+    and then clears the temporary ids of every node in the database. Writing chunk by chunk
+    needs each write to be all-or-nothing, so a crash never leaves a chunk half written or
+    marked done without its entities.
+    """
+
+    def __init__(self, driver: neo4j.Driver, database: str) -> None:
+        self._driver = driver
+        self._database = database
+        version, _, _ = get_version(driver, database)
+        self._node_query = upsert_node_query(
+            support_variable_scope_clause=is_version_5_23_or_above(version),
+            support_dynamic_labels=is_version_5_24_or_above(version),
+        )
+        self._rel_query = upsert_relationship_query(
+            support_variable_scope_clause=is_version_5_23_or_above(version)
+        )
+        driver.execute_query(
+            "CREATE INDEX __entity__tmp_internal_id IF NOT EXISTS "
+            "FOR (n:__KGBuilder__) ON (n.__tmp_internal_id)",
+            database_=database,
+        )
+
+    @staticmethod
+    def _node_row(node: Neo4jNode) -> dict[str, Any]:
+        """Same row shape as Neo4jWriter: extracted entities also get the __Entity__ label."""
+        row = node.model_dump()
+        row["labels"] = [node.label] if node.label in _LEXICAL_LABELS else [node.label, "__Entity__"]
+        return row
+
+    def write(self, graph: Neo4jGraph, link_to_chunk: Optional[dict[str, Any]] = None) -> None:
+        """Write ``graph`` in one transaction. With ``link_to_chunk`` ({documentId, index}),
+        also link its nodes to that chunk and mark the chunk done."""
+        with self._driver.session(database=self._database) as session:
+            session.execute_write(self.write_in, graph, link_to_chunk)
+
+    def write_in(
+        self, tx: neo4j.ManagedTransaction, graph: Neo4jGraph, link_to_chunk: Optional[dict[str, Any]] = None
+    ) -> None:
+        """The writes of :meth:`write`, inside the caller's transaction."""
+        ids = [n.id for n in graph.nodes]
+        if graph.nodes:
+            tx.run(self._node_query, rows=[self._node_row(n) for n in graph.nodes]).consume()
+        if graph.relationships:
+            tx.run(self._rel_query, rows=[r.model_dump() for r in graph.relationships]).consume()
+        if link_to_chunk is not None:
+            tx.run(_LINK_TO_CHUNK, ids=ids, **link_to_chunk).consume()
+        if ids:
+            tx.run(_CLEAR_TMP_IDS, ids=ids).consume()
+
+
+# --------------------------------------------------------------------------------------
 # Pipeline
 # --------------------------------------------------------------------------------------
+
+_PROGRESS = """
+MATCH (d:Document {documentId: $id})
+WHERE NOT d:__Entity__
+OPTIONAL MATCH (d)<-[:FROM_DOCUMENT]-(c:Chunk)
+WITH d, c ORDER BY c.index
+RETURN d.__ingestStatus AS status, d.__extractionSchema AS schema, count(c) AS total,
+       [x IN collect(c) WHERE x.__extracted IS NULL | {index: x.index, text: x.text}] AS pending
+"""
+
+_FINISH = """
+MATCH (d:Document {documentId: $id})
+REMOVE d.__ingestStatus, d.__extractionSchema
+WITH d
+MATCH (d)<-[:FROM_DOCUMENT]-(c:Chunk)
+REMOVE c.__extracted
+"""
 
 _DOCUMENT_COUNTS = """
 MATCH (d:Document {documentId: $id})
@@ -199,6 +429,119 @@ RETURN count(DISTINCT c) AS chunks, count(DISTINCT e) AS entities
 """
 
 
+def _read_progress(
+    driver: neo4j.Driver, s: Settings, doc_id: str
+) -> Optional[tuple[GraphSchema, list[TextChunk], int]]:
+    """Schema, chunks still to process and total chunks of a stored document, or None if new."""
+    records, _, _ = driver.execute_query(_PROGRESS, id=doc_id, database_=s.neo4j_database)
+    if not records:
+        return None
+    r = records[0]
+    if r["status"] is None:  # already complete
+        return GraphSchema.create_empty(), [], r["total"]
+    schema = GraphSchema.model_validate_json(r["schema"]) if r["schema"] else GraphSchema.create_empty()
+    pending = [TextChunk(text=c["text"], index=c["index"]) for c in r["pending"]]
+    return schema, pending, r["total"]
+
+
+async def _start_document(
+    path: Path,
+    metadata: dict[str, str],
+    s: Settings,
+    driver: neo4j.Driver,
+    writer: GraphWriter,
+    on_stage: Callable[[str], None],
+) -> tuple[GraphSchema, list[TextChunk], int]:
+    """Read, split and embed a new PDF, then write its Document and Chunk nodes.
+
+    After this the document is already searchable by text. Entities are added afterwards.
+    """
+    on_stage("Reading PDF")
+    loaded = await MarkdownPdfLoader().run(filepath=str(path), metadata=metadata)
+    if not loaded.text.strip():
+        raise IngestionError("No text found in the PDF. Scanned (image-only) PDFs need OCR first.")
+
+    on_stage("Loading model")
+    await asyncio.to_thread(ensure_model_context, s)
+    on_stage("Extracting schema")
+    schema = await extract_schema(make_extraction_llm(s, purpose="schema"), driver, s, loaded.text)
+
+    on_stage("Splitting into chunks")
+    splitter = FixedSizeSplitter(chunk_size=s.chunk_size, chunk_overlap=s.chunk_overlap)
+    chunks = await splitter.run(text=loaded.text)
+    on_stage(f"Embedding {len(chunks.chunks)} chunks")
+    chunks = await TextChunkEmbedder(embedder=make_document_embedder(s)).run(text_chunks=chunks)
+
+    on_stage("Writing chunks to Neo4j")
+    document_info = loaded.document_info.model_copy(
+        update={
+            "metadata": {
+                **(loaded.document_info.metadata or {}),
+                "__ingestStatus": "extracting",
+                "__extractionSchema": schema.model_dump_json(),
+            }
+        }
+    )
+    lexical = await LexicalGraphBuilder().run(text_chunks=chunks, document_info=document_info)
+    await asyncio.to_thread(writer.write, lexical.graph)
+    return schema, chunks.chunks, len(chunks.chunks)
+
+
+async def _extract_chunks(
+    chunks: list[TextChunk],
+    total: int,
+    schema: GraphSchema,
+    doc_id: str,
+    s: Settings,
+    writer: GraphWriter,
+    on_stage: Callable[[str], None],
+) -> int:
+    """Extract entities from each chunk and commit them as soon as that chunk is done.
+
+    Returns how many chunks timed out. They are not marked done, so the next run retries them.
+    """
+    extractor = LegalEntityRelationExtractor(
+        llm=make_extraction_llm(s, output_schema=GRAPH_OUTPUT_SCHEMA),
+        prompt_template=LegalERExtractionTemplate(),
+    )
+    pruner = GraphPruning()
+    done, timed_out, in_a_row = total - len(chunks), 0, 0
+    remaining = iter(chunks)
+    on_stage(f"Extracting entities: {done} of {total} chunks")
+
+    async def worker() -> None:
+        nonlocal done, timed_out, in_a_row
+        for chunk in remaining:  # shared iterator: each chunk goes to exactly one worker
+            try:
+                graph = await extractor.extract_for_chunk(schema, "", chunk)
+            except httpx.TimeoutException:
+                # A local model can loop on one chunk; skip it instead of failing the document.
+                timed_out += 1
+                in_a_row += 1
+                if in_a_row >= MAX_CONSECUTIVE_TIMEOUTS:
+                    logger.error("%d model calls in a row timed out; stopping this document", in_a_row)
+                    raise
+                logger.warning("Chunk %d timed out; it will be retried on the next run", chunk.index)
+                continue
+            in_a_row = 0
+            extractor.update_ids(graph, chunk)  # node ids unique across chunks, as the library does
+            if graph.nodes:
+                graph = (await pruner.run(graph=graph, schema=schema)).graph
+            await asyncio.to_thread(writer.write, graph, {"documentId": doc_id, "index": chunk.index})
+            done += 1
+            on_stage(f"Extracting entities: {done} of {total} chunks")
+            if done % 25 == 0:
+                logger.info("Extracted %d of %d chunks", done, total)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(max(1, s.extraction_concurrency)):
+                group.create_task(worker())
+    except ExceptionGroup as eg:  # report the real error, not "unhandled errors in a TaskGroup"
+        raise eg.exceptions[0] from None
+    return timed_out
+
+
 async def ingest_pdf(
     path: Path,
     metadata: dict[str, str],
@@ -206,54 +549,49 @@ async def ingest_pdf(
     driver: neo4j.Driver,
     on_stage: Callable[[str], None] = lambda _stage: None,
 ) -> dict[str, int]:
-    """Parse one PDF and merge its entities and relationships into the graph."""
-    on_stage("Reading PDF")
-    loader = MarkdownPdfLoader()
-    loaded = await loader.run(filepath=str(path))
-    if not loaded.text.strip():
-        raise IngestionError("No text found in the PDF. Scanned (image-only) PDFs need OCR first.")
+    """Parse one PDF and merge its entities and relationships into the graph.
 
-    on_stage("Loading model")
-    await asyncio.to_thread(ensure_model_context, s)
-    on_stage("Extracting schema")
-    schema = await extract_schema(make_extraction_llm(s), driver, s, loaded.text)
-    llm = make_extraction_llm(s, skip_timeouts=True)  # per-chunk extraction: skip a stuck chunk
+    Chunks and embeddings are written first. Entities are then written chunk by chunk, each
+    in its own transaction, so an interruption loses at most the chunks being processed at
+    that moment. If ``metadata["documentId"]`` names an unfinished document, this resumes it.
+    """
+    # Tasks and threads started below inherit this, so the model call log names the document.
+    with call_context(document=metadata.get("fileName", path.name)):
+        return await _ingest_pdf(path, metadata, s, driver, on_stage)
 
-    kg_builder = SimpleKGPipeline(
-        llm=llm,
-        driver=driver,
-        embedder=make_document_embedder(s),
-        schema=schema,
-        from_file=True,
-        file_loader=loader,  # same instance, so the PDF is converted only once
-        text_splitter=FixedSizeSplitter(chunk_size=s.chunk_size, chunk_overlap=s.chunk_overlap),
-        prompt_template=LegalERExtractionTemplate(),
-        perform_entity_resolution=True,
-        on_error="IGNORE",  # a chunk with unparseable output is skipped, not fatal
-        neo4j_database=s.neo4j_database,
-    )
 
-    async def report(event: Event) -> None:
-        task = getattr(event, "task_name", None)
-        if event.event_type == EventType.TASK_STARTED and task in PIPELINE_STAGES:
-            on_stage(PIPELINE_STAGES[task])
+async def _ingest_pdf(
+    path: Path,
+    metadata: dict[str, str],
+    s: Settings,
+    driver: neo4j.Driver,
+    on_stage: Callable[[str], None],
+) -> dict[str, int]:
+    doc_id = metadata["documentId"]
+    writer = await asyncio.to_thread(GraphWriter, driver, s.neo4j_database)
+    progress = await asyncio.to_thread(_read_progress, driver, s, doc_id)
+    if progress is None:
+        schema, pending, total = await _start_document(path, metadata, s, driver, writer, on_stage)
+    else:
+        schema, pending, total = progress
+        logger.info("Resuming %s: %d of %d chunks left", path.name, len(pending), total)
+        on_stage("Loading model")
+        await asyncio.to_thread(ensure_model_context, s)
 
-    try:
-        kg_builder.runner.pipeline.event_notifier.add_callback(report)
-    except AttributeError:  # progress reporting is optional
-        pass
+    timed_out = await _extract_chunks(pending, total, schema, doc_id, s, writer, on_stage)
 
-    await kg_builder.run_async(file_path=str(path), document_metadata=metadata)
+    on_stage("Merging duplicate entities")
+    await SinglePropertyExactMatchResolver(driver=driver, neo4j_database=s.neo4j_database).run()
+    if not timed_out:
+        await asyncio.to_thread(driver.execute_query, _FINISH, id=doc_id, database_=s.neo4j_database)
 
-    records, _, _ = driver.execute_query(
-        _DOCUMENT_COUNTS, id=metadata["documentId"], database_=s.neo4j_database
-    )
+    records, _, _ = driver.execute_query(_DOCUMENT_COUNTS, id=doc_id, database_=s.neo4j_database)
     counts = {"chunks": records[0]["chunks"], "entities": records[0]["entities"]} if records else {}
-    counts["skipped"] = llm.skipped_calls
-    if llm.skipped_calls:
+    counts["timed_out"] = timed_out
+    if timed_out:
         logger.warning(
-            "%s: %d of %s chunks timed out and were skipped, so some entities are missing",
-            path.name, llm.skipped_calls, counts.get("chunks", "?"),
+            "%s: %d of %d chunks timed out; upload the same PDF again to retry them",
+            path.name, timed_out, total,
         )
     if not counts.get("chunks"):
         raise IngestionError("The pipeline finished but no chunks were written to Neo4j.")
@@ -270,13 +608,18 @@ WHERE d.documentId IS NOT NULL AND NOT d:__Entity__
 OPTIONAL MATCH (d)<-[:FROM_DOCUMENT]-(c:Chunk)
 OPTIONAL MATCH (c)<-[:FROM_CHUNK]-(e:__Entity__)
 RETURN d.documentId AS id, d.fileName AS fileName, d.uploadedAt AS uploadedAt,
-       d.fileSize AS fileSize, count(DISTINCT c) AS chunks, count(DISTINCT e) AS entities
+       d.fileSize AS fileSize, d.__ingestStatus IS NULL AS complete,
+       count(DISTINCT c) AS chunks, count(DISTINCT e) AS entities,
+       count(DISTINCT CASE WHEN c.__extracted THEN c END) AS extracted
 """
 
 _FIND_BY_HASH = """
 MATCH (d:Document {fileHash: $hash})
 WHERE NOT d:__Entity__
-RETURN d.fileName AS fileName LIMIT 1
+RETURN d.documentId AS id, d.fileName AS fileName, d.uploadedAt AS uploadedAt,
+       d.__ingestStatus IS NULL AS complete
+ORDER BY complete DESC
+LIMIT 1
 """
 
 
@@ -306,21 +649,39 @@ class IngestionService:
 
     # ---- submission -------------------------------------------------------------------
 
-    def find_duplicate(self, file_hash: str) -> Optional[str]:
-        for job in self._jobs.values():
-            if job.file_hash == file_hash and job.status != "failed":
-                return job.file_name
+    def _find_by_hash(self, file_hash: str) -> Optional[dict[str, Any]]:
         records, _, _ = self._driver.execute_query(
             _FIND_BY_HASH, hash=file_hash, database_=self._s.neo4j_database
         )
-        return records[0]["fileName"] if records else None
+        return dict(records[0]) if records else None
+
+    def find_duplicate(self, file_hash: str) -> Optional[str]:
+        """Name of a finished, queued or running document with the same content.
+
+        An unfinished document in the graph is not a duplicate: uploading it again resumes it.
+        """
+        for job in self._jobs.values():
+            if job.file_hash == file_hash and job.status in ("queued", "processing", "done"):
+                return job.file_name
+        found = self._find_by_hash(file_hash)
+        return found["fileName"] if found and found["complete"] else None
+
+    def find_incomplete(self, file_hash: str) -> Optional[dict[str, Any]]:
+        """The unfinished document with this content ({id, fileName, uploadedAt}), if any."""
+        found = self._find_by_hash(file_hash)
+        return found if found and not found["complete"] else None
 
     def submit(self, file_name: str, data: bytes, file_hash: str) -> Job:
         assert self._queue is not None, "IngestionService.start() was not called"
-        doc_id = uuid.uuid4().hex
+        resume = self.find_incomplete(file_hash)
+        doc_id = resume["id"] if resume else uuid.uuid4().hex
         path = self._s.upload_dir / f"{doc_id}.pdf"
         path.write_bytes(data)
         job = Job(id=doc_id, file_name=file_name, file_path=path, file_hash=file_hash, file_size=len(data))
+        if resume:  # keep the stored document's name and date, so the list shows one entry
+            job.file_name = resume["fileName"] or file_name
+            job.uploaded_at = resume["uploadedAt"] or job.uploaded_at
+            job.stage = "Waiting in queue (resuming)"
         self._jobs[doc_id] = job
         self._queue.put_nowait(doc_id)
         return job
@@ -345,20 +706,25 @@ class IngestionService:
                 "file_name": r["fileName"],
                 "file_size": int(r["fileSize"] or 0),
                 "uploaded_at": r["uploadedAt"],
-                "status": "done",
+                "status": "done" if r["complete"] else "incomplete",
                 "stage": None,
                 "error": None,
-                "warning": None,
+                "warning": None if r["complete"] else _resume_hint(r["extracted"], r["chunks"]),
                 "chunks": r["chunks"],
                 "entities": r["entities"],
             }
             for r in records
         }
+        # The graph is the source of truth for finished and unfinished documents. Jobs add
+        # what the graph cannot know: queued or running work, and why a run failed.
         for job in self._jobs.values():
-            entry = docs.setdefault(job.id, {"chunks": 0, "entities": 0})
-            entry.update(job.to_dict())
-            if job.status == "done":
-                entry["stage"] = None
+            entry = docs.get(job.id)
+            if entry is None:  # nothing written yet (queued, early stages, or failed early)
+                docs[job.id] = {**job.to_dict(), "chunks": 0, "entities": 0}
+            elif job.status in ("queued", "processing"):
+                entry.update(status=job.status, stage=job.stage, warning=None)
+            elif job.status == "failed":
+                entry["error"] = job.error  # its saved progress keeps it "incomplete"
         return sorted(docs.values(), key=lambda d: d.get("uploaded_at") or "", reverse=True)
 
     # ---- worker -----------------------------------------------------------------------
@@ -386,10 +752,13 @@ class IngestionService:
             job.status, job.stage, job.error = "failed", None, f"{type(exc).__name__}: {exc}"
         else:
             logger.info("Ingested %s: %s", job.file_name, counts)
-            job.status, job.stage = "done", None
-            if counts.get("skipped"):
+            job.stage = None
+            if counts.get("timed_out"):
+                job.status = "incomplete"
                 job.warning = (
-                    f"{counts['skipped']} chunk(s) timed out and were skipped. "
-                    "Some entities from those passages are missing."
+                    f"{counts['timed_out']} chunk(s) timed out. "
+                    "Upload the same PDF again to retry them."
                 )
+            else:
+                job.status = "done"
         job.finished_at = _now()

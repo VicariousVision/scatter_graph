@@ -1,4 +1,4 @@
-"""Vector and fulltext indexes on the Chunk nodes that SimpleKGPipeline writes."""
+"""Vector and fulltext indexes on the Chunk nodes written during ingestion."""
 
 import neo4j
 from neo4j_graphrag.indexes import create_fulltext_index, create_vector_index
